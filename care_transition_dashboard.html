@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Care Transition Efficiency &amp; Placement Outcome Analytics</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.35.2/plotly.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<style>
+:root{color-scheme:light;--bg:#eef2f5;--card:#fff;--ink:#14283d;--mute:#526579;--flow:#0f766e;--warn:#b45309;--line:#d3dce4}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0e1a27;--card:#172839;--ink:#e8eff5;--mute:#a3b4c4;--flow:#2dd4bf;--warn:#fbbf24;--line:#2d4256}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:16px}
+h1{font-size:1.6rem;line-height:1.2;margin:8px 0}h2{font-size:1.15rem;margin:28px 0 8px}
+p,small{color:var(--mute)}
+.box{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
+b{display:block;font-size:1.5rem}
+label{display:block;color:var(--mute);font-size:.85rem}
+input,button{font:inherit;width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+button{background:var(--ink);color:var(--bg);cursor:pointer}
+.pipe{display:flex;flex-wrap:wrap;gap:6px}
+.stage{flex:1 1 170px;background:var(--card);border-left:6px solid var(--flow);border-radius:6px;padding:12px}
+.alert{border-left:6px solid var(--warn);margin:6px 0}
+.scroll{overflow:auto;max-height:320px}
+table{width:100%;border-collapse:collapse;white-space:nowrap}td,th{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Care Transition Efficiency &amp; Placement Outcome Analytics</h1>
+<p>U.S. Unaccompanied Alien Children care pipeline: CBP custody, HHS/ORR care, discharge to sponsors.</p>
+<div class="grid box">
+ <label>Upload CSV or Excel<input type="file" id="file" accept=".csv,.xlsx,.xls"></label>
+ <label>Data file link (optional)<input id="url" value="https://acf.gov/system/files/documents/orr/HHS-UAC-Daily-Data_2026.12.08.xlsx"></label>
+ <label>Load from link; rechecks every 6 hours while open<button id="fetch">Load from link</button></label>
+</div>
+<p id="status" role="status">No data loaded. Upload the official HHS UAC daily file to begin. <a href="https://acf.gov/orr/data/uac-daily-data" target="_blank">Official download page</a></p>
+
+<div id="app" hidden>
+ <div class="grid box">
+  <label>From<input type="date" id="from"></label>
+  <label>To<input type="date" id="to"></label>
+  <label>Alert: CBP custody above<input type="number" id="tCbp" value="500"></label>
+  <label>Alert: HHS care above<input type="number" id="tHhs" value="8000"></label>
+  <label>Alert: transfer ratio below %<input type="number" id="tTer" value="50"></label>
+  <label>Alert: backlog streak (reports)<input type="number" id="tRun" value="5"></label>
+ </div>
+ <h2>Alerts</h2><div id="alerts"></div>
+ <h2>Care pipeline</h2><div class="pipe" id="pipe"></div>
+ <h2>Efficiency metrics</h2><div class="grid" id="kpis"></div>
+ <h2>CBP custody</h2><div class="box" id="c1"></div>
+ <h2>HHS care</h2><div class="box" id="c2"></div>
+ <h2>Transfers and discharges</h2><div class="box" id="c3"></div>
+ <h2>Cumulative backlog change</h2>
+ <p>A rising line means more children entered a stage than left it. This is a change over the selected period, not a head count.</p>
+ <div class="box" id="c4"></div>
+ <h2>Bottlenecks: longest backlog streaks</h2><div class="box scroll" id="runs"></div>
+ <h2>Monthly summary</h2><div class="box scroll" id="months"></div>
+</div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const KEYS={a:h=>/apprehend/.test(h),t:h=>/transfer/.test(h),c:h=>/cbp custody/.test(h)&&!/apprehend|transfer/.test(h),h:h=>/in hhs/.test(h),d:h=>/discharg/.test(h)};
+let data=[],timer;
+
+function load(buf,name){
+ try{
+  const wb=XLSX.read(buf,{type:'array',cellDates:true});
+  const rows=XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{defval:null});
+  const heads=Object.keys(rows[0]||{});
+  const find=f=>heads.find(h=>f(h.toLowerCase().replace(/\s+/g,' ')));
+  const dateCol=find(h=>h.includes('date'));
+  const cols={};for(const k in KEYS)cols[k]=find(KEYS[k]);
+  if(!dateCol||!Object.values(cols).some(Boolean))throw Error('Need a Date column and at least one UAC measure column.');
+  const byDay=new Map();
+  for(const r of rows){
+   if(!r[dateCol])continue;
+   const x=new Date(r[dateCol]);if(isNaN(x))continue;
+   x.setHours(x.getHours()+12);
+   const day=[x.getFullYear(),x.getMonth()+1,x.getDate()].map(n=>String(n).padStart(2,'0')).join('-');
+   const o={day};
+   for(const k in cols){const s=String(r[cols[k]]??'').replace(/,/g,'').trim();o[k]=s!==''&&!isNaN(s)?+s:null}
+   byDay.set(day,o);
+  }
+  data=[...byDay.values()].sort((x,y)=>x.day.localeCompare(y.day));
+  if(!data.length)throw Error('No dated rows found.');
+  $('from').value=data[0].day;$('to').value=data.at(-1).day;
+  const missing=Object.keys(cols).filter(k=>!cols[k]).length;
+  $('status').textContent=`${name}: ${data.length} reporting days, ${data[0].day} to ${data.at(-1).day}. Missing measure columns: ${missing}.`;
+  $('app').hidden=false;render();
+ }catch(e){$('status').textContent='Could not read this file. '+e.message}
+}
+
+const pairs=(r,x,y)=>r.filter(o=>o[x]!=null&&o[y]!=null);
+const sum=(r,k)=>r.reduce((s,o)=>s+o[k],0);
+function ratio(r,x,y){const p=pairs(r,x,y),b=sum(p,y);return p.length&&b?sum(p,x)/b:null}
+const last=(r,k)=>[...r].reverse().find(o=>o[k]!=null)?.[k];
+const total=(r,k)=>r.some(o=>o[k]!=null)?sum(r.filter(o=>o[k]!=null),k):null;
+const num=(v,d=0)=>v==null?'Not available':v.toLocaleString('en-US',{maximumFractionDigits:d});
+const pct=v=>v==null?'Not available':num(v*100,1)+'%';
+const card=(n,v,note)=>`<div class="box">${n}<b>${v}</b><small>${note}</small></div>`;
+const table=(head,rows)=>rows.length?`<table><tr>${head.map(h=>`<th>${h}</th>`).join('')}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join('')}</tr>`).join('')}</table>`:'None in this period.';
+
+function streaks(r,x,y,stage){
+ const out=[];let s=null;
+ for(const o of r){
+  const gap=o[x]!=null&&o[y]!=null?o[x]-o[y]:0;
+  if(gap>0){if(!s){s={stage,start:o.day,n:0,sum:0};out.push(s)}s.n++;s.sum+=gap;s.end=o.day}
+  else s=null;
+ }
+ return out;
+}
+
+function plot(id,traces){
+ const css=getComputedStyle(document.documentElement),v=n=>css.getPropertyValue(n).trim();
+ if(!traces.some(t=>t.y.some(n=>n!=null))){Plotly.purge(id);$(id).textContent='Not available in this dataset.';return}
+ if(!$(id).classList.contains('js-plotly-plot'))$(id).textContent='';
+ Plotly.react(id,traces,{height:300,margin:{l:45,r:10,t:10,b:30},paper_bgcolor:'transparent',plot_bgcolor:'transparent',font:{color:v('--ink')},xaxis:{gridcolor:v('--line')},yaxis:{gridcolor:v('--line')},legend:{orientation:'h'},colorway:[v('--flow'),v('--warn')]},{responsive:true,displayModeBar:false});
+}
+
+function render(){
+ const r=data.filter(o=>o.day>=$('from').value&&o.day<=$('to').value);
+ $('pipe').innerHTML=[['Entered CBP custody',total(r,'a'),'Total in period'],['In CBP custody',last(r,'c'),'Latest in period'],['Transferred to HHS',total(r,'t'),'Total in period'],['In HHS care',last(r,'h'),'Latest in period'],['Discharged',total(r,'d'),'Total in period']].map(s=>`<div class="stage">${s[0]}<b>${num(s[1])}</b><small>${s[2]}</small></div>`).join('');
+
+ const ter=ratio(r,'t','c'),dei=ratio(r,'d','h'),thr=ratio(r,'d','a');
+ const net=pairs(r,'a','d'),acc=net.length?(sum(net,'a')-sum(net,'d'))/net.length:null;
+ const cbpDays=ratio(r,'c','t'),hhsDays=ratio(r,'h','d');
+ $('kpis').innerHTML=[
+  card('Transfer Efficiency Ratio',pct(ter),'Transfers ÷ CBP custody, summed over reports'),
+  card('Discharge Effectiveness Index',pct(dei),'Discharges ÷ HHS care, per reporting day'),
+  card('Pipeline Throughput Rate',pct(thr),'Discharges ÷ CBP intakes; can exceed 100%'),
+  card('Backlog Accumulation Rate',num(acc,1),'(Intakes − discharges) per reporting day'),
+  card('Estimated CBP time',num(cbpDays,1),'Custody ÷ transfers, in reporting days; estimate'),
+  card('Estimated HHS time',num(hhsDays,1),'Care ÷ discharges, in reporting days; estimate'),
+  card('Placement Success Rate','Not available','Needs post-placement results for each child'),
+  card('Outcome Stability Score','Not available','Needs follow-up data such as disruptions or returns')].join('');
+
+ const runs=[...streaks(r,'a','t','CBP'),...streaks(r,'t','d','HHS')].sort((x,y)=>y.n-x.n||y.sum-x.sum);
+ const al=[];
+ const over=(k,limit,label)=>{const n=r.filter(o=>o[k]!=null&&o[k]>limit).length;if(n)al.push(`${label} was above ${num(limit)} on ${n} reporting days.`)};
+ over('c',+$('tCbp').value,'CBP custody');over('h',+$('tHhs').value,'HHS care');
+ if(ter!=null&&ter*100<+$('tTer').value)al.push(`Transfer ratio is ${pct(ter)}, below your limit.`);
+ const long=runs.filter(s=>s.n>=+$('tRun').value).length;
+ if(long)al.push(`${long} backlog streaks reached your length limit.`);
+ $('alerts').innerHTML=r.length?(al.map(a=>`<div class="box alert">${a}</div>`).join('')||'<p>No threshold crossed.</p>'):'<p>No data in this date range.</p>';
+
+ const x=r.map(o=>o.day),line=(k,name)=>({x,y:r.map(o=>o[k]),name,type:'scatter',mode:'lines'});
+ plot('c1',[line('c','In CBP custody'),line('a','New intakes')]);
+ plot('c2',[line('h','In HHS care')]);
+ plot('c3',[line('t','Transfers'),line('d','Discharges')]);
+ const cum=(p,q,name)=>{let s=0;return{x,name,type:'scatter',mode:'lines',y:r.map(o=>o[p]!=null&&o[q]!=null?s+=o[p]-o[q]:null),connectgaps:true}};
+ plot('c4',[cum('a','t','CBP stage'),cum('t','d','HHS stage')]);
+
+ $('runs').innerHTML=table(['Stage','From','To','Reports','Net added'],runs.slice(0,10).map(s=>[s.stage,s.start,s.end,s.n,num(s.sum)]));
+ const m={};r.forEach(o=>(m[o.day.slice(0,7)]??=[]).push(o));
+ $('months').innerHTML=table(['Month','Reports','Transfers','Discharges','Transfer ratio'],Object.entries(m).map(([k,v])=>[k,v.length,num(total(v,'t')),num(total(v,'d')),pct(ratio(v,'t','c'))]));
+}
+
+async function fromLink(){
+ const u=$('url').value.trim();if(!u)return;
+ $('status').textContent='Loading from link…';
+ try{
+  const res=await fetch(u,{cache:'no-store'});
+  if(!res.ok)throw Error();
+  load(await res.arrayBuffer(),'Linked file');
+  clearInterval(timer);timer=setInterval(fromLink,216e5);
+ }catch(e){$('status').textContent='The browser could not load this link (the site may block it). Download the file from the official page, then upload it above.'}
+}
+$('fetch').onclick=fromLink;
+$('file').onchange=async e=>{const f=e.target.files[0];if(f){clearInterval(timer);load(await f.arrayBuffer(),f.name)}};
+['from','to','tCbp','tHhs','tTer','tRun'].forEach(i=>$(i).onchange=render);
+matchMedia('(prefers-color-scheme: dark)').onchange=()=>data.length&&render();
+</script>
+</body>
+</html>
